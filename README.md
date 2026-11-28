@@ -25,12 +25,16 @@ Close your MacBook, put it in your bag and walk away: downloads, builds, long-ru
 - **Stay Awake** – your Mac keeps running with the lid shut, on battery or plugged in. The keyboard light turns off to save battery, and your lid-open settings pick up again when you open it.
 - **Keep Screen On** – the screen stays on at minimum brightness instead of turning off. Your brightness comes back when you open the lid.
 
+**On the move**
+
+- **Stay Online** – when your home Wi-Fi drops or gets too weak, your Mac joins your iPhone's hotspot within seconds, instead of the minutes macOS takes. When your home Wi-Fi is back in reach, it switches back, which macOS doesn't do on its own. Choose which Wi-Fi is home and which hotspot to use. Your home Wi-Fi always comes first, and MacCoffee remembers this setting.
+
 **And also**
 
 - **Turn All On / Turn All Off** – everything at once.
 - **Turn Off After** – a timer from 15 minutes to 12 hours, after which everything turns off.
 - **Low Battery Safety** – everything turns off at 10% battery, so a Mac in a bag can't drain flat.
-- **Starts fresh** – everything is off when MacCoffee opens, and quitting turns everything off.
+- **Starts fresh** – everything that keeps your Mac awake is off when MacCoffee opens, and quitting turns it all off.
 - **Open at Login** – if you want it there all the time.
 
 ## The menu bar icon
@@ -60,6 +64,8 @@ cd MacCoffee
 This builds MacCoffee, copies it to your Applications folder and opens it. Look for the cup in your menu bar.
 
 The first time you turn on **Stay Awake** for a closed lid, macOS asks for your password. It only asks once.
+
+When you turn on **Stay Online**, macOS asks you to allow MacCoffee under Accessibility.
 
 ## Uninstall
 

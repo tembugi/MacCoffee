@@ -75,6 +75,8 @@ struct LidTests {
             check("Turn All On turns Keep Screen On on", model.keepScreenOnWhenClosed)
             model.turnEverythingOff(askForPassword: false)
 
+            stayOnlineTests()
+
             print(failures == 0 ? "All tests passed" : "\(failures) failed")
             exit(failures == 0 ? 0 : 1)
         }

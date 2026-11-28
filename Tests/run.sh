@@ -1,6 +1,6 @@
 #!/bin/bash
-# Runs the app's logic with the lid, the sleep setting, the keyboard light and the screen brightness
-# simulated, so nothing on this Mac changes. Power assertions are real, but only last while it runs.
+# Runs the app's logic with the lid, the sleep setting, the keyboard light, the screen brightness and
+# the Wi-Fi simulated, so nothing on this Mac changes. Power assertions are real, but only last while it runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,11 +19,14 @@ sed -e 's/^@main$//' \
     -e 's#private static let get = dlsym(framework, "DisplayServicesGetBrightness").*#private static let get: GetFn? = { _, p in p.pointee = fakeBrightness; return 0 }#' \
     -e 's#private static let set = dlsym(framework, "DisplayServicesSetBrightness").*#private static let set: SetFn? = { _, v in fakeBrightness = v; brightnessSets.append(v); return 0 }#' \
     -e 's#private func updateLidState#func updateLidState#' \
+    -e 's#run("/usr/sbin/networksetup", "-setairportnetwork", device, name)#(status: Int32(1), output: "simulated")#' \
+    -e 's#AXUIElementPerformAction(element, kAXPressAction as CFString) == .success#false#' \
     Sources/MacCoffee.swift > "$out/App.swift"
 
 # Never test against the real Mac: stop if any simulation above no longer matches the app's code.
 for real in '"/usr/bin/sudo"' 'executeAndReturnError' '"displaysleepnow"' 'KeyboardLight.turnOffForClosedLid()' \
-            'KeyboardLight.keepOn(' 'dlsym(framework, "DisplayServicesSetBrightness")' 'private func updateLidState'; do
+            'KeyboardLight.keepOn(' 'dlsym(framework, "DisplayServicesSetBrightness")' 'private func updateLidState' \
+            '"-setairportnetwork"' 'AXUIElementPerformAction('; do
     if grep -qF "$real" "$out/App.swift"; then
         echo "Tests/run.sh: the simulation no longer covers $real in Sources/MacCoffee.swift" >&2
         exit 1
@@ -34,5 +37,5 @@ for fake in 'fakeLidClosed {' 'fakeSleepDisabled {' 'return run("/usr/bin/pmset"
 done
 
 xcrun swiftc -parse-as-library -swift-version 5 -suppress-warnings -target "$(uname -m)-apple-macos14.0" \
-    "$out/App.swift" Tests/LidTests.swift -o "$out/tests"
+    "$out/App.swift" Tests/LidTests.swift Tests/StayOnlineTests.swift -o "$out/tests"
 "$out/tests"
