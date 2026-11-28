@@ -3,6 +3,9 @@ import Combine
 import IOKit.pwr_mgt
 import IOKit.ps
 import ServiceManagement
+import CoreWLAN
+import Network
+import ApplicationServices
 
 @main
 enum MacCoffeeMain {
@@ -22,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menuBarItem = MenuBarItem(model: AwakeModel.shared)
+        StayOnline.shared.start()
 
         // `kill` skips applicationWillTerminate, so clean up on SIGTERM too.
         signal(SIGTERM, SIG_IGN)
@@ -114,7 +118,7 @@ final class MenuBarItem: NSObject {
         // Clicking the icon to close the panel takes the focus away from it first, which
         // already closed it a moment ago: that click mustn't open it again.
         guard ProcessInfo.processInfo.systemUptime - panel.closedAt > 0.3 else { return }
-        panel.show(MenuView(model: model), below: button)
+        panel.show(MenuView(model: model, online: StayOnline.shared), below: button)
         // The click un-highlights the icon once it ends, so highlight it after that.
         DispatchQueue.main.async { [weak self] in
             guard let self, panel.isVisible else { return }
@@ -136,7 +140,7 @@ extension MenuBarItem: @preconcurrency NSStatusItemExpandedInterfaceDelegate {
             session.cancel()
             return
         }
-        panel.show(MenuView(model: model), below: button)
+        panel.show(MenuView(model: model, online: StayOnline.shared), below: button)
     }
 
     func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
@@ -677,6 +681,474 @@ enum Battery {
     }
 }
 
+// MARK: - Stay Online
+
+/// Keeps the Mac online while you move between your home Wi-Fi and your phone's hotspot: joins
+/// the hotspot as soon as home Wi-Fi drops or fades, and goes back home once it's clearly in reach.
+/// macOS waits minutes before trying the hotspot, and never leaves one you picked yourself.
+@MainActor
+final class StayOnline: ObservableObject {
+    static let shared = StayOnline()
+
+    @Published var isOn: Bool {
+        didSet {
+            UserDefaults.standard.set(isOn, forKey: "stayOnline")
+            if isOn { askForAccessibility() }
+            restart()
+        }
+    }
+    @Published var homeNetwork: String {
+        didSet { UserDefaults.standard.set(homeNetwork, forKey: "homeNetwork"); restart() }
+    }
+    @Published var hotspotNetwork: String {
+        didSet { UserDefaults.standard.set(hotspotNetwork, forKey: "hotspotNetwork"); restart() }
+    }
+    @Published private(set) var status = Status.off
+    /// The Wi-Fi networks this Mac remembers, to choose from.
+    @Published private(set) var savedNetworks: [String] = []
+    /// Whether it may pick a network in the Wi-Fi menu (Accessibility permission).
+    @Published private(set) var canUseWiFiMenu = AXIsProcessTrusted()
+
+    enum Status: Equatable {
+        case off, notSetUp, wifiOff, otherConnection, onWiFi, onHotspot, offline
+        case joining(String), couldNotJoin(String)
+    }
+
+    private var policy = StayOnlinePolicy()
+    private let events = WiFiEvents()
+    private var pathMonitor: NWPathMonitor?
+    private var path: NWPath?
+    private var checkTimer: Timer?
+    private var busy = false // a scan or a join is under way
+    private var lastFailure: String?
+    private var generation = 0 // turning it off or changing a network forgets work in flight
+    private let queue = DispatchQueue(label: "MacCoffee.StayOnline")
+
+    private init() {
+        let defaults = UserDefaults.standard
+        isOn = defaults.bool(forKey: "stayOnline")
+        homeNetwork = defaults.string(forKey: "homeNetwork") ?? ""
+        hotspotNetwork = defaults.string(forKey: "hotspotNetwork") ?? ""
+    }
+
+    func start() {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+                                                          object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                // macOS rejoins by itself after waking up: give it a moment first.
+                let online = StayOnline.shared
+                online.policy.wokeUp(at: Date())
+                online.evaluate()
+            }
+        }
+        restart()
+    }
+
+    /// When the panel opens.
+    func refresh() {
+        canUseWiFiMenu = AXIsProcessTrusted()
+        DispatchQueue.global().async {
+            let names = WiFi.savedNetworks()
+            DispatchQueue.main.async { MainActor.assumeIsolated { StayOnline.shared.savedNetworks = names } }
+        }
+    }
+
+    func openAccessibilitySettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+
+    fileprivate func wifiChanged() { evaluate() }
+
+    private func askForAccessibility() {
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        canUseWiFiMenu = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+    }
+
+    private func restart() {
+        generation += 1
+        busy = false
+        lastFailure = nil
+        policy = StayOnlinePolicy()
+        if isOn { watch() } else { stopWatching() }
+        evaluate()
+    }
+
+    // No polling: macOS tells us when the Wi-Fi joins, drops, changes signal or turns off.
+    private func watch() {
+        guard pathMonitor == nil else { return }
+        let client = CWWiFiClient.shared()
+        client.delegate = events
+        for event in [CWEventType.linkDidChange, .linkQualityDidChange, .powerDidChange] {
+            try? client.startMonitoringEvent(with: event)
+        }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            MainActor.assumeIsolated {
+                StayOnline.shared.path = path
+                StayOnline.shared.evaluate()
+            }
+        }
+        monitor.start(queue: .main)
+        pathMonitor = monitor
+    }
+
+    private func stopWatching() {
+        try? CWWiFiClient.shared().stopMonitoringAllEvents()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        path = nil
+        checkTimer?.invalidate()
+        checkTimer = nil
+    }
+
+    /// The Wi-Fi as it is right now. macOS hides network names from apps without Location
+    /// permission, so this never reads them: a phone hotspot shows as a metered connection.
+    private func snapshot() -> StayOnlinePolicy.WiFi {
+        let interface = WiFi.interface
+        let signal = interface?.rssiValue() ?? 0
+        let viaWiFi = path?.usesInterfaceType(.wifi) ?? false
+        return StayOnlinePolicy.WiFi(powerOn: interface?.powerOn() ?? false,
+                                     linked: signal != 0 && interface?.wlanChannel() != nil,
+                                     onHotspot: viaWiFi && path?.isExpensive == true,
+                                     signal: signal,
+                                     otherConnection: path?.status == .satisfied && !viaWiFi)
+    }
+
+    private func evaluate() {
+        checkTimer?.invalidate()
+        checkTimer = nil
+        guard isOn else { status = .off; return }
+        guard !homeNetwork.isEmpty, !hotspotNetwork.isEmpty else { status = .notSetUp; return }
+        guard !busy else { return }
+        let wifi = snapshot()
+        if wifi.linked { lastFailure = nil }
+        let current: Status = !wifi.powerOn ? .wifiOff
+            : wifi.otherConnection ? .otherConnection
+            : lastFailure.map { .couldNotJoin($0) }
+            ?? (!wifi.linked ? .offline : wifi.onHotspot ? .onHotspot : .onWiFi)
+        if current != status { status = current } // the signal changes every few seconds; the status rarely
+        act(policy.decide(wifi, now: Date()))
+    }
+
+    private func act(_ action: StayOnlinePolicy.Action) {
+        switch action {
+        case .wait: scheduleCheck()
+        case .checkHome: checkHome()
+        case .joinHome: join(home: true)
+        case .joinHotspot: join(home: false)
+        }
+    }
+
+    private func scheduleCheck() {
+        guard let date = policy.nextCheck else { return }
+        let timer = Timer(fire: date, interval: 0, repeats: false) { _ in
+            MainActor.assumeIsolated { StayOnline.shared.evaluate() }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        checkTimer = timer
+    }
+
+    private func checkHome() {
+        busy = true
+        let name = homeNetwork, run = generation
+        Task {
+            let signal = await background { WiFi.signal(of: name) }
+            guard generation == run else { return }
+            busy = false
+            act(policy.homeChecked(signal: signal, wifi: snapshot(), now: Date()))
+        }
+    }
+
+    private func join(home: Bool) {
+        busy = true
+        let name = home ? homeNetwork : hotspotNetwork, run = generation
+        status = .joining(name)
+        Task {
+            let joined = await connect(to: name, home: home)
+            guard generation == run else { return }
+            busy = false
+            if !joined {
+                policy.joinFailed(home: home, at: Date())
+                lastFailure = name
+            }
+            evaluate()
+        }
+    }
+
+    private func connect(to name: String, home: Bool) async -> Bool {
+        // The Wi-Fi menu is the sure way onto an iPhone's hotspot: it wakes the hotspot even
+        // when it isn't broadcasting. Home Wi-Fi always broadcasts, so a plain join does, unseen.
+        let menuFirst = !home && AXIsProcessTrusted()
+        if menuFirst, await pickInMenu(name, home: home) { return true }
+        let inRange = home ? true : await background { WiFi.signal(of: name) } != nil
+        if inRange {
+            _ = await background { WiFi.join(name) }
+            if await isConnected(home: home, within: 10) { return true }
+        }
+        return menuFirst ? false : await pickInMenu(name, home: home)
+    }
+
+    private func pickInMenu(_ name: String, home: Bool) async -> Bool {
+        guard await background({ WiFiMenu.pick(name) }) else { return false }
+        return await isConnected(home: home, within: 20)
+    }
+
+    private func isConnected(home: Bool, within seconds: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            let wifi = snapshot()
+            if wifi.linked, wifi.onHotspot != home { return true }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        } while Date() < deadline
+        return false
+    }
+
+    /// Scans and joins take seconds, so they run away from the main thread.
+    private func background<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: work()) }
+        }
+    }
+}
+
+/// Stay Online's decisions, apart from the Wi-Fi itself so they can be tested.
+struct StayOnlinePolicy {
+    struct WiFi: Equatable {
+        var powerOn = true
+        var linked = true
+        var onHotspot = false
+        /// The current network's signal in dBm; 0 when not joined to one.
+        var signal = -50
+        /// A cable or another network is in use instead of Wi-Fi.
+        var otherConnection = false
+    }
+
+    enum Action: Equatable { case wait, checkHome, joinHome, joinHotspot }
+
+    static let weakSignal = -80 // dBm: around here a connection is about to drop
+    static let leavingSignal = -75 // dBm: Wi-Fi that drops after this weak was left behind
+    static let weakFor: TimeInterval = 10
+    static let goodHomeSignal = -72 // dBm: clearly good enough to go back home
+    static let offlineGrace: TimeInterval = 3 // macOS rejoins by itself after a blip
+    static let wakeGrace: TimeInterval = 10 // and after waking up
+    static let homeCheckInterval: TimeInterval = 30
+    static let homeRecheckInterval: TimeInterval = 10 // to confirm a first good sighting
+    static let offlineCheckInterval: TimeInterval = 5
+    static let homeRetryAfterFailure: TimeInterval = 300
+    static let hotspotRetryAfterFailure: TimeInterval = 20
+
+    /// When to decide again even if nothing changes; nil when only a change matters.
+    private(set) var nextCheck: Date?
+    private var quietUntil: Date?
+    private var offlineSince: Date?
+    private var weakSince: Date?
+    private var lastSignal = 0 // of home Wi-Fi (or another one) before it dropped
+    private var homeCheckedAt: Date?
+    private var homeSightings = 0 // good home signals in a row while on the hotspot
+    private var homeFailedAt: Date?
+    private var hotspotFailedAt: Date?
+
+    mutating func wokeUp(at now: Date) {
+        quietUntil = now + Self.wakeGrace
+        offlineSince = nil
+        weakSince = nil
+    }
+
+    mutating func joinFailed(home: Bool, at now: Date) {
+        if home { homeFailedAt = now } else { hotspotFailedAt = now }
+    }
+
+    mutating func decide(_ wifi: WiFi, now: Date) -> Action {
+        nextCheck = nil
+        guard wifi.powerOn, !wifi.otherConnection else {
+            offlineSince = nil
+            weakSince = nil
+            homeSightings = 0
+            return .wait
+        }
+        if let quietUntil, now < quietUntil { return wait(until: quietUntil) }
+
+        if !wifi.linked {
+            weakSince = nil
+            homeSightings = 0
+            let since = offlineSince ?? now
+            offlineSince = since
+            // Walked away from it: straight to the hotspot, without looking for home first.
+            if lastSignal != 0, lastSignal <= Self.leavingSignal,
+               now >= retryTime(hotspotFailedAt, Self.hotspotRetryAfterFailure) {
+                guard now >= since + Self.offlineGrace else { return wait(until: since + Self.offlineGrace) }
+                lastSignal = 0
+                return .joinHotspot
+            }
+            // Otherwise look for home first: it's preferred, and if it's not there, the hotspot it is.
+            let ready = max(since + Self.offlineGrace, (homeCheckedAt ?? .distantPast) + Self.offlineCheckInterval)
+            return now < ready ? wait(until: ready) : .checkHome
+        }
+        offlineSince = nil
+
+        if wifi.onHotspot {
+            weakSince = nil
+            lastSignal = 0
+            let interval = homeSightings > 0 ? Self.homeRecheckInterval : Self.homeCheckInterval
+            let due = (homeCheckedAt ?? .distantPast) + interval
+            return now < due ? wait(until: due) : .checkHome
+        }
+
+        // On home Wi-Fi (or another one): leave it for the hotspot before it drops.
+        homeSightings = 0
+        lastSignal = wifi.signal
+        guard wifi.signal <= Self.weakSignal else {
+            weakSince = nil
+            return .wait
+        }
+        let since = weakSince ?? now
+        weakSince = since
+        let ready = max(since + Self.weakFor, retryTime(hotspotFailedAt, Self.hotspotRetryAfterFailure))
+        return now < ready ? wait(until: ready) : .joinHotspot
+    }
+
+    /// What to do once a scan found the home network at `signal` dBm, or didn't find it (nil).
+    mutating func homeChecked(signal: Int?, wifi: WiFi, now: Date) -> Action {
+        homeCheckedAt = now
+        nextCheck = nil
+        guard wifi.powerOn, !wifi.otherConnection else { return .wait }
+        let good = (signal ?? Int.min) >= Self.goodHomeSignal
+        let homeAllowed = now >= retryTime(homeFailedAt, Self.homeRetryAfterFailure)
+        let hotspotAllowed = now >= retryTime(hotspotFailedAt, Self.hotspotRetryAfterFailure)
+
+        if !wifi.linked {
+            if good, homeAllowed { return .joinHome }
+            if hotspotAllowed { return .joinHotspot }
+            if signal != nil, homeAllowed { return .joinHome } // a weak home beats nothing
+            return wait(until: max(retryTime(hotspotFailedAt, Self.hotspotRetryAfterFailure),
+                                   now + Self.offlineCheckInterval))
+        }
+        guard wifi.onHotspot else { return .wait } // back on Wi-Fi in the meantime
+        homeSightings = good ? homeSightings + 1 : 0
+        if homeSightings >= 2, homeAllowed {
+            homeSightings = 0
+            return .joinHome
+        }
+        return wait(until: now + (homeSightings > 0 ? Self.homeRecheckInterval : Self.homeCheckInterval))
+    }
+
+    private mutating func wait(until date: Date) -> Action {
+        nextCheck = date
+        return .wait
+    }
+
+    private func retryTime(_ failedAt: Date?, _ wait: TimeInterval) -> Date {
+        failedAt.map { $0 + wait } ?? .distantPast
+    }
+}
+
+/// Hands CoreWLAN's Wi-Fi events, which arrive on its own queue, to Stay Online.
+final class WiFiEvents: NSObject, CWEventDelegate {
+    func linkDidChangeForWiFiInterface(withName interfaceName: String) { changed() }
+    func linkQualityDidChangeForWiFiInterface(withName interfaceName: String, rssi: Int, transmitRate: Double) { changed() }
+    func powerStateDidChangeForWiFiInterface(withName interfaceName: String) { changed() }
+
+    private func changed() {
+        DispatchQueue.main.async { MainActor.assumeIsolated { StayOnline.shared.wifiChanged() } }
+    }
+}
+
+/// The Wi-Fi, through CoreWLAN and `networksetup`. Without Location permission macOS hides
+/// network names from apps, so this never reads them: it asks for a network by its name instead.
+enum WiFi {
+    static var interface: CWInterface? { CWWiFiClient.shared().interface() }
+
+    /// The best signal of `name` in dBm if it's in range, from a fresh scan (takes a second or two).
+    static func signal(of name: String) -> Int? {
+        guard let found = try? interface?.scanForNetworks(withName: name, includeHidden: true) else { return nil }
+        return found.map(\.rssiValue).max()
+    }
+
+    /// Joins a remembered network, with the password macOS keeps for it.
+    @discardableResult
+    static func join(_ name: String) -> Bool {
+        guard let device = interface?.interfaceName else { return false }
+        let result = run("/usr/sbin/networksetup", "-setairportnetwork", device, name)
+        return result.status == 0 && result.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func savedNetworks() -> [String] {
+        guard let device = interface?.interfaceName else { return [] }
+        return run("/usr/sbin/networksetup", "-listpreferredwirelessnetworks", device).output
+            .split(separator: "\n").dropFirst() // "Preferred networks on en0:"
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+/// Picks a network in the Wi-Fi menu, as you would. For an iPhone that isn't broadcasting its
+/// hotspot, that's the only way in: the menu wakes the hotspot over Bluetooth, which only Apple's
+/// own apps may do. Needs Accessibility permission.
+enum WiFiMenu {
+    /// True once the network is picked, or already ticked; false if it can't be found.
+    static func pick(_ name: String) -> Bool {
+        guard AXIsProcessTrusted(), let icon = wifiIcon(), let menu = application("com.apple.controlcenter"),
+              press(icon) else { return false }
+        defer { if isOpen(menu) { _ = press(icon) } } // picking a network can close it already
+        // The menu fills in as it finds networks: a nearby iPhone can take a few seconds.
+        let deadline = Date().addingTimeInterval(8)
+        repeat {
+            if let item = windows(of: menu).lazy.compactMap({ find(in: $0, identifier: "wifi-network-" + name) }).first {
+                // A ticked network is already joined: pressing it again would disconnect it.
+                return attribute(item, "AXValue") as? Int == 1 || press(item)
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < deadline
+        return false
+    }
+
+    /// The Wi-Fi icon in the menu bar: MenuBarAgent's from macOS 27, Control Center's before.
+    private static func wifiIcon() -> AXUIElement? {
+        for app in ["com.apple.MenuBarAgent", "com.apple.controlcenter"].compactMap(application) {
+            if let bar = attribute(app, "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID(),
+               let icon = find(in: bar as! AXUIElement, identifier: "com.apple.menuextra.wifi") {
+                return icon
+            }
+        }
+        return nil
+    }
+
+    private static func isOpen(_ menu: AXUIElement) -> Bool {
+        windows(of: menu).contains { find(in: $0, identifier: "wifi-header") != nil }
+    }
+
+    private static func application(_ bundleID: String) -> AXUIElement? {
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.processIdentifier
+        else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 2)
+        return app
+    }
+
+    private static func windows(of app: AXUIElement) -> [AXUIElement] {
+        attribute(app, "AXWindows") as? [AXUIElement] ?? []
+    }
+
+    private static func find(in element: AXUIElement, identifier: String, depth: Int = 0) -> AXUIElement? {
+        if attribute(element, "AXIdentifier") as? String == identifier { return element }
+        guard depth < 12 else { return nil }
+        for child in attribute(element, "AXChildren") as? [AXUIElement] ?? [] {
+            if let found = find(in: child, identifier: identifier, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private static func press(_ element: AXUIElement) -> Bool {
+        AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+}
+
 // MARK: - Icons
 
 /// The steam over the cup in lid-closed mode. Core Animation flips through the ready-made
@@ -813,6 +1285,7 @@ enum CupIcon {
 
 struct MenuView: View {
     @ObservedObject var model: AwakeModel
+    @ObservedObject var online: StayOnline
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -860,6 +1333,26 @@ struct MenuView: View {
 
             Divider().padding(.vertical, 6)
 
+            SectionHeader(title: "On the Move")
+            SettingRow(icon: "wifi", title: "Stay Online", detail: stayOnlineDetail, isOn: $online.isOn)
+            if online.isOn {
+                SettingRow(icon: "house.fill", title: "Home Wi-Fi", detail: "Always preferred", highlighted: false) {
+                    networkPicker("Home Wi-Fi", selection: $online.homeNetwork)
+                }
+                SettingRow(icon: "personalhotspot", title: "Hotspot", detail: "When away from home", highlighted: false) {
+                    networkPicker("Hotspot", selection: $online.hotspotNetwork)
+                }
+                if !online.canUseWiFiMenu {
+                    SettingRow(icon: "hand.raised.fill", title: "Accessibility",
+                               detail: "Lets MacCoffee pick your hotspot in the Wi-Fi menu", highlighted: false) {
+                        Button("Allow…") { online.openAccessibilitySettings() }
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            Divider().padding(.vertical, 6)
+
             SettingRow(icon: "timer", title: "Turn Off After",
                        detail: model.offAt.map { "All off at \($0.formatted(date: .omitted, time: .shortened))" }
                            ?? "Stays on until you turn it off",
@@ -893,7 +1386,40 @@ struct MenuView: View {
         }
         .padding(10)
         .frame(width: 320)
-        .onAppear { model.refresh() }
+        .onAppear {
+            model.refresh()
+            online.refresh()
+        }
+    }
+
+    private var stayOnlineDetail: String {
+        let home = online.homeNetwork, hotspot = online.hotspotNetwork
+        switch online.status {
+        case .off: return "Switches to your hotspot when home Wi-Fi drops, and back"
+        case .notSetUp: return "Choose your home Wi-Fi and hotspot"
+        case .wifiOff: return "Wi-Fi is off"
+        case .otherConnection: return "Using a cable or another connection"
+        case .onWiFi: return "On Wi-Fi. \(hotspot) takes over if it drops."
+        case .onHotspot: return "On \(hotspot). Back to \(home) when it's in reach."
+        case .offline: return "Looking for \(home) or \(hotspot)…"
+        case .joining(let name): return "Joining \(name)…"
+        case .couldNotJoin(let name): return "Couldn't join \(name). Trying again soon."
+        }
+    }
+
+    /// The remembered networks, plus the chosen one even if macOS has forgotten it.
+    private func networkPicker(_ title: String, selection: Binding<String>) -> some View {
+        let names = online.savedNetworks.contains(selection.wrappedValue) || selection.wrappedValue.isEmpty
+            ? online.savedNetworks : [selection.wrappedValue] + online.savedNetworks
+        return Picker(title, selection: selection) {
+            Text("Choose…").tag("")
+            Divider()
+            ForEach(names, id: \.self) { Text($0).tag($0) }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .frame(width: 120)
     }
 
     private func durationLabel(_ minutes: Int) -> String {

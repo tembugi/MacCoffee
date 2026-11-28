@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.0 – 2026-11-28
+- Stay Online: when your home Wi-Fi drops or fades, your Mac joins your hotspot within seconds instead of minutes, and goes back to your home Wi-Fi once it's in reach. You choose which Wi-Fi and which hotspot.
+
 ## 0.2.5 – 2026-10-29
 - The menu opens in the same place and at the right size every time, instead of every other time being cut off or too tall.
 
