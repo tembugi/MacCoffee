@@ -5,6 +5,7 @@ nonisolated(unsafe) var fakeLidClosed: Bool? = false
 nonisolated(unsafe) var fakeSleepDisabled: Bool? = false
 nonisolated(unsafe) var fakeBrightness: Float = 0.47
 nonisolated(unsafe) var brightnessSets: [Float] = []
+nonisolated(unsafe) var brightnessTypes: Set<Int32> = []
 nonisolated(unsafe) var displaySleepNowCalls = 0
 
 nonisolated(unsafe) var failures = 0
@@ -66,6 +67,8 @@ struct LidTests {
             check("turning Stay Awake off with the lid shut releases the screen", held().isEmpty, "\(held())")
             model.prepareForQuit()
             check("quitting while dimmed restores the brightness", brightnessSets.last == 0.47, "\(brightnessSets)")
+            check("brightness is only set around auto-brightness, so it learns nothing from it",
+                  brightnessTypes == [ScreenBrightness.linear], "\(brightnessTypes)")
             fakeLidClosed = false
             model.updateLidState()
 

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.1 – 2026-12-01
+- Keep Screen On no longer throws off auto-brightness: the screen used to come back brighter than before after the lid had been closed.
+
 ## 0.3.0 – 2026-11-28
 - Stay Online: when your home Wi-Fi drops or fades, your Mac joins your hotspot within seconds instead of minutes, and goes back to your home Wi-Fi once it's in reach. You choose which Wi-Fi and which hotspot.
 

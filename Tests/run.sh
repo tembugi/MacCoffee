@@ -16,8 +16,8 @@ sed -e 's/^@main$//' \
     -e 's#run("/usr/bin/pmset", "displaysleepnow")#displaySleepNowCalls += 1#' \
     -e 's#KeyboardLight.turnOffForClosedLid()#()#' \
     -e 's#KeyboardLight.keepOn(#_ = (#' \
-    -e 's#private static let get = dlsym(framework, "DisplayServicesGetBrightness").*#private static let get: GetFn? = { _, p in p.pointee = fakeBrightness; return 0 }#' \
-    -e 's#private static let set = dlsym(framework, "DisplayServicesSetBrightness").*#private static let set: SetFn? = { _, v in fakeBrightness = v; brightnessSets.append(v); return 0 }#' \
+    -e 's#private static let get = dlsym(framework, "DisplayServicesGetLinearBrightness").*#private static let get: GetFn? = { _, p in p.pointee = fakeBrightness; return 0 }#' \
+    -e 's#private static let set = dlsym(framework, "DisplayServicesSetBrightnessWithType").*#private static let set: SetFn? = { _, t, v in fakeBrightness = v; brightnessSets.append(v); brightnessTypes.insert(t); return 0 }#' \
     -e 's#private func updateLidState#func updateLidState#' \
     -e 's#run("/usr/sbin/networksetup", "-setairportnetwork", device, name)#(status: Int32(1), output: "simulated")#' \
     -e 's#AXUIElementPerformAction(element, kAXPressAction as CFString) == .success#false#' \
@@ -25,7 +25,8 @@ sed -e 's/^@main$//' \
 
 # Never test against the real Mac: stop if any simulation above no longer matches the app's code.
 for real in '"/usr/bin/sudo"' 'executeAndReturnError' '"displaysleepnow"' 'KeyboardLight.turnOffForClosedLid()' \
-            'KeyboardLight.keepOn(' 'dlsym(framework, "DisplayServicesSetBrightness")' 'private func updateLidState' \
+            'KeyboardLight.keepOn(' 'dlsym(framework, "DisplayServicesGetLinearBrightness")' \
+            'dlsym(framework, "DisplayServicesSetBrightnessWithType")' 'private func updateLidState' \
             '"-setairportnetwork"' 'AXUIElementPerformAction('; do
     if grep -qF "$real" "$out/App.swift"; then
         echo "Tests/run.sh: the simulation no longer covers $real in Sources/MacCoffee.swift" >&2

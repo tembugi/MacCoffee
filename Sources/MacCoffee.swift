@@ -562,16 +562,24 @@ enum KeyboardLight {
 
 /// The built-in screen's brightness, through DisplayServices: a private framework, as macOS has
 /// no public brightness API for Apple silicon (it's what the brightness keys use).
+///
+/// Brightness is set on the linear scale, which goes around auto-brightness. Setting it like the
+/// brightness keys do would teach auto-brightness that the user wants the screen that bright in
+/// that light: dimming behind the closed lid, and restoring while the light sensor still reads the
+/// dark, would leave the screen brighter than before. Auto-brightness can't be turned off and on
+/// again around it either, as turning it on resets everything it has learned.
 @MainActor
 enum ScreenBrightness {
     /// The lowest step of the brightness keys: as dim as it gets while surely staying lit.
-    static let minimum: Float = 1 / 16
+    static let minimum: Float = 0
+    /// DisplayServices' brightness type for the linear scale.
+    static let linear: Int32 = 5
 
     private typealias GetFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
-    private typealias SetFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private typealias SetFn = @convention(c) (CGDirectDisplayID, Int32, Float) -> Int32
     private static let framework = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
-    private static let get = dlsym(framework, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: GetFn.self) }
-    private static let set = dlsym(framework, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: SetFn.self) }
+    private static let get = dlsym(framework, "DisplayServicesGetLinearBrightness").map { unsafeBitCast($0, to: GetFn.self) }
+    private static let set = dlsym(framework, "DisplayServicesSetBrightnessWithType").map { unsafeBitCast($0, to: SetFn.self) }
     private static var levelBeforeLidClosed: Float?
 
     static func dimForClosedLid() {
@@ -579,13 +587,22 @@ enum ScreenBrightness {
         var level: Float = 0
         guard get(display, &level) == 0, level > minimum else { return }
         levelBeforeLidClosed = level
-        _ = set(display, minimum)
+        _ = set(display, linear, minimum)
+        // Auto-brightness reads the light sensor for a moment after the lid closes and may undo
+        // the dimming, so dim again once it has gone quiet.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            MainActor.assumeIsolated {
+                guard levelBeforeLidClosed != nil, let display = builtInDisplay else { return }
+                _ = set(display, linear, minimum)
+            }
+        }
     }
 
+    /// Auto-brightness, if on, then takes over from here as the light sensor sees the room.
     static func restoreAfterLidOpened() {
         guard let level = levelBeforeLidClosed, let display = builtInDisplay, let set else { return }
         levelBeforeLidClosed = nil
-        _ = set(display, level)
+        _ = set(display, linear, level)
     }
 
     private static var builtInDisplay: CGDirectDisplayID? {
